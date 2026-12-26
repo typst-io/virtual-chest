@@ -5,6 +5,7 @@ import com.zaxxer.hikari.HikariDataSource
 import dev.entree.vchest.FileChangeListener
 import dev.entree.vchest.JDBCUtils
 import dev.entree.vchest.config.PluginConfig
+import dev.entree.vchest.heartbeat.HeartbeatEngine
 import io.typst.bukkit.kotlin.serialization.bukkitPluginYaml
 import io.typst.command.bukkit.BukkitCommands
 import kotlinx.serialization.encodeToString
@@ -14,16 +15,38 @@ import org.bukkit.scheduler.BukkitTask
 import org.mockito.Mockito.*
 import java.io.Closeable
 import java.nio.file.Path
+import java.sql.Connection
 import java.sql.SQLException
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Consumer
 
-/** Invokes the real onEnable and its real file-reload callback, intercepting external resources. */
-class ConfigReloadScope(directory: Path, initial: PluginConfig = PluginConfig(dbPassword = "test-password")) : Closeable {
-    val scope = PluginTestScope(directory.toFile())
+/**
+ * Invokes the real onEnable and its real file-reload callback, intercepting external resources.
+ *
+ * With [deferredIo], repositories of a reload are only created when the test runs [io].
+ */
+class ConfigReloadScope(
+    directory: Path,
+    initial: PluginConfig = PluginConfig(dbPassword = "test-password"),
+    deferredIo: Boolean = false,
+) : Closeable {
+    val io = TestExecutor(deferredIo)
+    val scope = PluginTestScope(directory.toFile(), ioExecutor = io)
     val configurations = mutableListOf<HikariConfig>()
     val pools = mutableListOf<HikariDataSource>()
-    val closedPools = mutableSetOf<HikariDataSource>()
+
+    /** Pools are closed by the database threads. */
+    val closedPools: MutableSet<HikariDataSource> = ConcurrentHashMap.newKeySet()
+
+    /** Stands for connecting and migrating; throws if the database cannot be used. */
+    var onInitDatabase: () -> Unit = {}
+
+    /** What a pool hands out. Called on the database threads. */
+    @Volatile
+    var onConnect: (HikariDataSource) -> Connection = {
+        throw SQLException("database boundary mocked in lifecycle tests")
+    }
     private val resources = mutableListOf<AutoCloseable>(scope)
     private lateinit var reloadListener: Consumer<String>
 
@@ -31,13 +54,13 @@ class ConfigReloadScope(directory: Path, initial: PluginConfig = PluginConfig(db
         try {
             resources += mockStatic(JDBCUtils::class.java, CALLS_REAL_METHODS).apply {
                 `when`<Unit> { JDBCUtils.initDatabase(any(HikariDataSource::class.java), any(), anyString()) }
-                    .thenAnswer { null }
+                    .thenAnswer { onInitDatabase(); null }
             }
             resources += mockConstruction(HikariDataSource::class.java) { pool, context ->
                 pools += pool
                 configurations += context.arguments().single() as HikariConfig
                 doAnswer { closedPools += pool; null }.`when`(pool).close()
-                `when`(pool.connection).thenThrow(SQLException("database boundary mocked in lifecycle tests"))
+                doAnswer { onConnect(pool) }.`when`(pool).connection
             }
             resources += mockStatic(FileChangeListener::class.java).apply {
                 `when`<Optional<Closeable>> {
@@ -60,9 +83,13 @@ class ConfigReloadScope(directory: Path, initial: PluginConfig = PluginConfig(db
         }
     }
 
-    fun reload(config: PluginConfig) = reloadListener.accept(bukkitPluginYaml.encodeToString(config))
+    fun reload(config: PluginConfig) = reload(bukkitPluginYaml.encodeToString(config))
+
+    /** What the file watcher does after config.yml was changed to [text]. */
+    fun reload(text: String) = reloadListener.accept(text)
 
     override fun close() {
+        HeartbeatEngine.cancel()
         resources.asReversed().forEach { it.close() }
     }
 }

@@ -16,28 +16,6 @@ data class JDBCContext(
     var classLoader: ClassLoader?,
 ) {
     companion object {
-        fun ofMariaDB(
-            logger: Logger,
-            host: String,
-            port: String,
-            username: String,
-            password: String,
-            dbName: String,
-        ): JDBCContext {
-            return JDBCContext(
-                logger,
-                host,
-                port,
-                username,
-                password,
-                dbName,
-                "mariadb",
-                null,
-                "org.mariadb.jdbc.Driver",
-                null
-            )
-        }
-
         fun ofMySQL(
             logger: Logger,
             host: String,

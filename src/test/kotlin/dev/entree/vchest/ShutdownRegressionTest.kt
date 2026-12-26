@@ -1,37 +1,36 @@
 package dev.entree.vchest
 
+import dev.entree.vchest.cmd.ChestCommand
 import dev.entree.vchest.support.PluginTestScope
-import org.bukkit.Material
 import org.bukkit.inventory.Inventory
-import org.bukkit.inventory.InventoryView
-import org.bukkit.inventory.ItemStack
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.*
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 class ShutdownRegressionTest {
+    /** Bukkit marks the plugin as disabled before calling onDisable, so its listeners stay silent. */
+    private fun PluginTestScope.disable() {
+        receivesEvents = false
+        plugin.onDisable()
+    }
+
     @Test
     fun `shutdown saves a chest viewed by its owner`() {
         PluginTestScope().use { scope ->
             val owner = scope.player()
-            val ownerId = owner.uniqueId
-            val inventory = mock(Inventory::class.java)
-            `when`(inventory.contents).thenReturn(arrayOf(ItemStack(Material.DIAMOND)))
-            val view = mock(InventoryView::class.java)
-            `when`(view.topInventory).thenReturn(inventory)
-            `when`(owner.openInventory).thenReturn(view)
-            scope.openingChests[ownerId] = ChestViewContext(ownerId, 1, ownerId)
-            var saved: Map<Int, ByteArray>? = null
-            doAnswer {
-                saved = it.getArgument(2)
-                CompletableFuture.completedFuture(intArrayOf(1))
-            }.`when`(scope.repository).upsertChest(eq(ownerId) ?: ownerId, eq(1), anyMap())
-            mockConstruction(ItemStack::class.java) { item, _ ->
-                `when`(item.serializeAsBytes()).thenReturn(byteArrayOf(42))
-            }.use { scope.plugin.onDisable() }
-            assertNotNull(saved)
-            assertArrayEquals(byteArrayOf(42), saved!![0])
+            assertTrue(ChestCommand.openChest(OpenChestContext(owner, 1)).join())
+            scope.inventories.single().setItem(0, scope.item(byteArrayOf(42)))
+            scope.disable()
+
+            val saved = scope.saves.single()
+            assertEquals(owner.uniqueId, saved.owner)
+            assertEquals(1, saved.num)
+            assertArrayEquals(byteArrayOf(42), saved.items[0])
+            assertFalse(scope.isViewing(owner), "Items could still be taken out of an open view")
         }
     }
 
@@ -40,34 +39,51 @@ class ShutdownRegressionTest {
         PluginTestScope().use { scope ->
             val owner = scope.player()
             val viewer = scope.player()
-            val ownerId = owner.uniqueId
-            val viewerId = viewer.uniqueId
+            assertTrue(ChestCommand.openChest(OpenChestContext(viewer, 1, owner)).join())
+            scope.inventories.single().setItem(0, scope.item(byteArrayOf(42)))
+            // The owner looks at something else meanwhile.
             val ownerInventory = mock(Inventory::class.java)
-            val viewerInventory = mock(Inventory::class.java)
             `when`(ownerInventory.contents).thenReturn(emptyArray())
-            `when`(viewerInventory.contents).thenReturn(arrayOf(ItemStack(Material.DIAMOND)))
-            val ownerView = mock(InventoryView::class.java)
-            val viewerView = mock(InventoryView::class.java)
-            `when`(ownerView.topInventory).thenReturn(ownerInventory)
-            `when`(viewerView.topInventory).thenReturn(viewerInventory)
-            `when`(owner.openInventory).thenReturn(ownerView)
-            `when`(viewer.openInventory).thenReturn(viewerView)
-            scope.openingChests[ownerId] = ChestViewContext(ownerId, 1, viewerId)
-            var saved: Map<Int, ByteArray>? = null
-            doAnswer {
-                saved = it.getArgument(2)
-                CompletableFuture.completedFuture(intArrayOf(1))
-            }.`when`(scope.repository).upsertChest(eq(ownerId) ?: ownerId, eq(1), anyMap())
-            // Paper's item serialization requires a server implementation; isolate that boundary.
-            val marker = byteArrayOf(42)
-            mockConstruction(ItemStack::class.java) { item, _ ->
-                `when`(item.serializeAsBytes()).thenReturn(marker)
-            }.use {
-                scope.plugin.onDisable()
+            owner.openInventory(ownerInventory)
+            scope.disable()
+
+            val saved = scope.saves.single()
+            assertEquals(owner.uniqueId, saved.owner, "The owner's chest must be persisted")
+            assertEquals(1, saved.num)
+            assertEquals(setOf(0), saved.items.keys, "The admin's diamond must not be replaced by the owner's empty inventory")
+            assertArrayEquals(byteArrayOf(42), saved.items[0])
+        }
+    }
+
+    @Test
+    fun `shutdown closes the repository only after a running save has finished`() {
+        PluginTestScope(queued = true).use { scope ->
+            val events = CopyOnWriteArrayList<String>()
+            val owner = scope.player()
+            scope.onSave = {
+                CompletableFuture.supplyAsync({
+                    events += "saved"
+                    intArrayOf(1)
+                }, CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS))
             }
-            assertNotNull(saved, "The owner's chest must be persisted")
-            assertEquals(setOf(0), saved!!.keys, "The admin's diamond must not be replaced by the owner's empty inventory")
-            assertArrayEquals(marker, saved!![0])
+            doAnswer { events += "repository closed"; null }
+                .`when`(scope.repository).close(any(Duration::class.java) ?: Duration.ZERO)
+            val opening = ChestCommand.openChest(
+                OpenChestContext(owner, 1, onClose = { events += if (it.isSuccess) "callback" else "failure" })
+            )
+            scope.drainUntil("the chest is open") { opening.isDone }
+            assertTrue(opening.join())
+            scope.disable()
+            assertEquals(listOf("saved", "callback", "repository closed"), events.toList())
+        }
+    }
+
+    @Test
+    fun `shutdown after a failed start does not throw`() {
+        PluginTestScope().use { scope ->
+            ChestPlugin::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(scope.plugin, null)
+            assertDoesNotThrow { scope.disable() }
+            assertEquals(emptyList<String>(), scope.logs.map { it.message })
         }
     }
 }

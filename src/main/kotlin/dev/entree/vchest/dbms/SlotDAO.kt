@@ -15,6 +15,7 @@ data class SlotDAO(
         if (slot != other.slot) return false
         if (chestNum != other.chestNum) return false
         if (playerId != other.playerId) return false
+        if (!itemBytes.contentEquals(other.itemBytes)) return false
 
         return true
     }
@@ -23,6 +24,7 @@ data class SlotDAO(
         var result = slot
         result = 31 * result + chestNum
         result = 31 * result + playerId
+        result = 31 * result + itemBytes.contentHashCode()
         return result
     }
 }

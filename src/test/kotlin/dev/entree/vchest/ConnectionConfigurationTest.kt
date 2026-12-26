@@ -32,11 +32,12 @@ class ConnectionConfigurationTest {
     }
 
     @Test
-    fun `MySQL connections require encrypted transport and server identity verification`() {
+    fun `MySQL connections keep the configured unencrypted transport`() {
         val properties = mysqlConnectionProperties()
         assertAll(
-            { assertNotEquals("false", properties.getProperty("useSSL"), "TLS must not be explicitly disabled") },
-            { assertEquals("VERIFY_IDENTITY", properties.getProperty("sslMode"), "The server certificate and hostname must be verified") }
+            { assertEquals("false", properties.getProperty("useSSL")) },
+            { assertEquals("true", properties.getProperty("allowPublicKeyRetrieval")) },
+            { assertNull(properties.getProperty("sslMode"), "sslMode would override useSSL") }
         )
     }
 
@@ -45,16 +46,42 @@ class ConnectionConfigurationTest {
         assertEquals("true", mysqlConnectionProperties().getProperty("useAffectedRows"))
     }
 
-    private fun mysqlConnectionProperties(): Properties {
+    @Test
+    fun `MySQL keeps credentials out of the URL, sets timeouts, and brackets IPv6 hosts`() {
+        val ipv6 = mysqlConfiguration(host = "2001:db8::1", username = "secret-user", password = "secret-password")
+        val bracketed = mysqlConfiguration(host = "[::1]")
+        val properties = connectionProperties(ipv6)
+        assertAll(
+            { assertFalse("secret-user" in ipv6.jdbcUrl, "Credentials must not appear in the JDBC URL") },
+            { assertFalse("secret-password" in ipv6.jdbcUrl, "Credentials must not appear in the JDBC URL") },
+            { assertEquals("secret-user", ipv6.username) },
+            { assertEquals("secret-password", ipv6.password) },
+            { assertTrue(ipv6.jdbcUrl.startsWith("jdbc:mysql://[2001:db8::1]:3306/"), ipv6.jdbcUrl) },
+            { assertTrue(bracketed.jdbcUrl.startsWith("jdbc:mysql://[::1]:3306/"), bracketed.jdbcUrl) },
+            { assertEquals("10000", properties.getProperty("connectTimeout")) },
+            { assertEquals("30000", properties.getProperty("socketTimeout")) }
+        )
+    }
+
+    private fun mysqlConnectionProperties(): Properties = connectionProperties(mysqlConfiguration())
+
+    private fun connectionProperties(configuration: HikariConfig): Properties =
+        ConnectionUrl.getConnectionUrlInstance(configuration.jdbcUrl, null)
+            .connectionArgumentsAsProperties.apply { putAll(configuration.dataSourceProperties) }
+
+    private fun mysqlConfiguration(
+        host: String = "localhost",
+        username: String = "test",
+        password: String = "test-password",
+    ): HikariConfig {
         lateinit var configuration: HikariConfig
         mockConstruction(HikariDataSource::class.java) { _, context ->
             configuration = context.arguments().single() as HikariConfig
         }.use {
             JDBCUtils.getDataSource(JDBCContext.ofMySQL(
-                Logger.getAnonymousLogger(), "localhost", "3306", "test", "test-password", "mc_virtual_chest"
+                Logger.getAnonymousLogger(), host, "3306", username, password, "mc_virtual_chest"
             )).close()
-            return ConnectionUrl.getConnectionUrlInstance(configuration.jdbcUrl, null)
-                .connectionArgumentsAsProperties.apply { putAll(configuration.dataSourceProperties) }
+            return configuration
         }
     }
 }

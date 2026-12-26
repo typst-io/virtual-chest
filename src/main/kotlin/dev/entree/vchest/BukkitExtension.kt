@@ -22,25 +22,32 @@ fun Plugin.runTaskAsync(delay: Long = 0, runnable: () -> Unit): BukkitTask {
     }.runTaskLaterAsynchronously(this, delay)
 }
 
+/**
+ * Runs [supplier] off the main thread; a caller on another thread runs it directly.
+ *
+ * The future fails if the work cannot be scheduled, for example because the plugin is disabled.
+ */
 fun <A> Plugin.futureTaskAsync(delay: Long = 0, supplier: Supplier<A>): CompletableFuture<A> {
-    return if (isEnabled && Bukkit.isPrimaryThread()) {
-        val future = CompletableFuture<A>()
-        val taskId = runTaskAsync(delay) {
-            try {
-                future.complete(supplier.get())
-            } catch (ex: Exception) {
-                future.completeExceptionally(ex)
-            }
-        }.taskId
-        future
-    } else {
-        val future = try {
-            CompletableFuture.completedFuture(supplier.get())
-        } catch (ex: Exception) {
-            CompletableFuture.failedFuture(ex)
+    val future = CompletableFuture<A>()
+    val work: () -> Unit = {
+        try {
+            future.complete(supplier.get())
+        } catch (ex: Throwable) {
+            future.completeExceptionally(ex)
         }
-        future
     }
+    if (!Bukkit.isPrimaryThread()) {
+        work()
+    } else if (!isEnabled) {
+        future.completeExceptionally(IllegalStateException("The plugin $name is disabled"))
+    } else {
+        try {
+            runTaskAsync(delay, work)
+        } catch (ex: Throwable) {
+            future.completeExceptionally(ex)
+        }
+    }
+    return future
 }
 
 fun Player.giveItemOrDrop(item: ItemStack) {

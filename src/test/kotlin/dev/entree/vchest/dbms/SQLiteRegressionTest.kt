@@ -18,7 +18,7 @@ class SQLiteRegressionTest {
                 db.migrate()
                 val owner = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to byteArrayOf(42)))
+                db.putChest(1, 1, byteArrayOf(42))
                 assertEquals(1, db.open(owner)!!.size, "The first open must succeed")
                 assertNull(db.open(owner), "An unexpired lease must reject the second reader")
             }
@@ -33,30 +33,31 @@ class SQLiteRegressionTest {
                 val owner = UUID.randomUUID()
                 val item = byteArrayOf(42)
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to item))
-                assertArrayEquals(item, db.open(owner)!!.single().itemBytes)
+                db.putChest(1, 1, item)
+                assertArrayEquals(item, db.open(owner)!!.single().itemBytes) // the lease stays unsaved
                 assertArrayEquals(item, db.slotBytes(), "A crash before close must not lose the only durable copy")
             }
         }
     }
 
     @Test
-    fun `a restart after an unsaved open can recover the stored items`() {
+    fun `a restart after an unsaved open keeps the stored items for recovery`() {
         PluginTestScope().use {
             val path = directory.resolve("restart.db")
+            val lease = UUID.randomUUID()
             val owner = UUID.randomUUID()
             val item = byteArrayOf(42)
             DatabaseFixture.sqlite(path).use { db ->
                 db.migrate()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to item))
-                assertEquals(1, db.open(owner)!!.size)
+                db.putChest(1, 1, item)
+                assertEquals(1, db.open(owner, leaseId = lease)!!.size)
             }
             DatabaseFixture.sqlite(path).use { restarted ->
                 restarted.expireLease()
-                val recovered = restarted.open(owner)!!
-                assertEquals(1, recovered.size, "Reopening after a crash must recover the stored item")
-                assertArrayEquals(item, recovered.single().itemBytes)
+                val reopened = restarted.open(owner)
+                assertEquals(emptyList<SlotDAO>(), reopened, "The items may already be in the player's possession")
+                assertArrayEquals(item, restarted.recoveryBytes().getValue(lease).single())
             }
         }
     }
@@ -86,7 +87,9 @@ class SQLiteRegressionTest {
                 db.migrate()
                 val owner = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(3 to byteArrayOf(10, 20)))
+                val lease = UUID.randomUUID()
+                assertEquals(emptyList<SlotDAO>(), db.open(owner, leaseId = lease))
+                db.save(owner, mapOf(3 to byteArrayOf(10, 20)), leaseId = lease)
                 val slot = db.open(owner)!!.single()
                 assertEquals(3, slot.slot)
                 assertArrayEquals(byteArrayOf(10, 20), slot.itemBytes)

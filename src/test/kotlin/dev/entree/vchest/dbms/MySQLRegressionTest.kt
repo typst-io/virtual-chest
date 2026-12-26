@@ -1,11 +1,9 @@
 package dev.entree.vchest.dbms
 
 import com.zaxxer.hikari.HikariDataSource
-import dev.entree.vchest.cmd.ChestCommand
 import dev.entree.vchest.support.DatabaseFixture
 import dev.entree.vchest.support.IsolatedMySQL
 import dev.entree.vchest.support.PluginTestScope
-import org.bukkit.inventory.ItemStack
 import org.jooq.SQLDialect
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Assertions.*
@@ -40,13 +38,15 @@ class MySQLRegressionTest {
         migrate()
     }
 
+    private fun scenario(run: (DatabaseFixture) -> Unit) = PluginTestScope().use { database().use(run) }
+
     @Test
     fun `an unexpired chest lease rejects a second open`() {
         PluginTestScope().use {
             database().use { db ->
                 val owner = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to byteArrayOf(42)))
+                db.putChest(1, 1, byteArrayOf(42))
                 assertArrayEquals(byteArrayOf(42), db.open(owner)!!.single().itemBytes)
                 assertNull(db.open(owner), "useAffectedRows=true must reject an unchanged lock row")
             }
@@ -60,14 +60,18 @@ class MySQLRegressionTest {
                 val owner = UUID.randomUUID()
                 val oldContents = byteArrayOf(42)
                 val newContents = byteArrayOf(99)
+                val leaseA = UUID.randomUUID()
+                val leaseB = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to oldContents))
-                val serverAContents = db.open(owner)!!.single().itemBytes
+                db.putChest(1, 1, oldContents)
+                val serverAContents = db.open(owner, leaseId = leaseA)!!.single().itemBytes
                 db.expireLease()
-                assertNotNull(db.open(owner), "Server B must acquire the expired lease")
-                db.save(owner, mapOf(0 to newContents))
+                assertNotNull(db.open(owner, leaseId = leaseB), "Server B must acquire the expired lease")
+                db.save(owner, mapOf(0 to newContents), leaseId = leaseB)
                 // A resumes after B commits; its old session must no longer have write authority.
-                runCatching { db.save(owner, mapOf(0 to serverAContents)) }
+                assertThrows(LeaseLostException::class.java) {
+                    db.save(owner, mapOf(0 to serverAContents), leaseId = leaseA)
+                }
                 assertArrayEquals(newContents, db.slotBytes(), "An expired session must not overwrite B's saved contents")
             }
         }
@@ -78,14 +82,15 @@ class MySQLRegressionTest {
         PluginTestScope().use {
             database().use { db ->
                 val owner = UUID.randomUUID()
+                val leaseA = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to byteArrayOf(42)))
-                assertNotNull(db.open(owner))
+                db.putChest(1, 1, byteArrayOf(42))
+                assertNotNull(db.open(owner, leaseId = leaseA))
                 db.expireLease()
                 assertNotNull(db.open(owner))
                 db.dsl.execute("UPDATE chest SET chest_expires_at = '2035-01-01 00:00:00'")
                 val before = db.dsl.fetchOne("SELECT chest_expires_at FROM chest")!!.get(0)
-                MySQLQueries.renewChestExpiration(db.dsl, setOf(ChestKey(1, owner)))
+                db.renew(owner, leaseA)
                 val after = db.dsl.fetchOne("SELECT chest_expires_at FROM chest")!!.get(0)
                 assertEquals(before, after, "Heartbeat from expired session A must not modify B's lease")
             }
@@ -97,15 +102,16 @@ class MySQLRegressionTest {
         PluginTestScope().use { scope ->
             database().use { db ->
                 val owner = UUID.randomUUID()
+                val lease = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to byteArrayOf(42)))
-                val withdrawnItem = db.open(owner)!!.single().itemBytes
-                val player = scope.player(owner)
+                db.putChest(1, 1, byteArrayOf(42))
+                val withdrawnItem = db.open(owner, leaseId = lease)!!.single().itemBytes
                 val unavailablePool = mock(HikariDataSource::class.java)
                 `when`(unavailablePool.connection).thenThrow(SQLException("simulated connection outage"))
-                val unavailableRepository = JDBCChestRepository(scope.plugin, unavailablePool, SQLDialect.MYSQL)
-                val close = ChestCommand.saveChest(player, 1, emptyMap<Int, ItemStack>(), unavailableRepository)
-                assertThrows(CompletionException::class.java) { close.join() }
+                JDBCChestRepository(scope.plugin, unavailablePool, SQLDialect.MYSQL).use { unavailableRepository ->
+                    val close = unavailableRepository.upsertChest(owner, 1, emptyMap(), lease)
+                    assertThrows(CompletionException::class.java) { close.join() }
+                }
                 db.expireLease()
                 val nextOpen = db.open(owner)!!
                 assertFalse(nextOpen.any { it.itemBytes.contentEquals(withdrawnItem) },
@@ -135,12 +141,49 @@ class MySQLRegressionTest {
         PluginTestScope().use {
             database().use { db ->
                 val owner = UUID.randomUUID()
+                val lease = UUID.randomUUID()
                 db.seedPlayer(owner)
-                db.save(owner, mapOf(0 to byteArrayOf(42)))
-                assertNotNull(db.open(owner))
-                db.save(owner, mapOf(0 to byteArrayOf(99)))
+                db.putChest(1, 1, byteArrayOf(42))
+                assertNotNull(db.open(owner, leaseId = lease))
+                db.save(owner, mapOf(0 to byteArrayOf(99)), leaseId = lease)
                 assertArrayEquals(byteArrayOf(99), db.open(owner)!!.single().itemBytes)
             }
         }
     }
+
+    @Test
+    fun `withdrawn contents never return after expiry and release`() =
+        scenario(LeaseScenarios::withdrawnContentsNeverReturn)
+
+    @Test
+    fun `releasing an unopened chest keeps its contents`() = scenario(LeaseScenarios::releaseKeepsContents)
+
+    @Test
+    fun `an expired lock from before leases keeps its contents`() =
+        scenario(LeaseScenarios::expiredLockFromBeforeLeasesKeepsContents)
+
+    @Test
+    fun `migration does not copy withdrawn contents`() = scenario(LeaseScenarios::snapshotExcludesWithdrawnContents)
+
+    @Test
+    fun `a stale lease is rejected and the current lease is renewed`() =
+        scenario(LeaseScenarios::staleLeaseIsRejectedAndCurrentLeaseIsRenewed)
+
+    @Test
+    fun `recovery restores the items only once`() = scenario(LeaseScenarios::recoveryIsRestoredOnlyOnce)
+
+    @Test
+    fun `recovery does not touch an occupied chest`() = scenario(LeaseScenarios::recoveryDoesNotTouchAnOccupiedChest)
+
+    @Test
+    fun `an import keeps expired contents and ends their lease`() =
+        scenario(LeaseScenarios::importKeepsExpiredContentsAndEndsTheirLease)
+
+    @Test
+    fun `an import into a used database changes nothing`() =
+        scenario(LeaseScenarios::importIntoAUsedDatabaseChangesNothing)
+
+    @Test
+    fun `a repeated save succeeds until the chest is reopened`() =
+        scenario(LeaseScenarios::repeatedSaveSucceedsUntilTheChestIsReopened)
 }

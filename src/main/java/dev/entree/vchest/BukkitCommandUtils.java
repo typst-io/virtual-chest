@@ -7,24 +7,24 @@ import org.bukkit.event.server.ServerCommandEvent;
 
 public class BukkitCommandUtils {
     public static ServerCommandEvent executeConsole(String cmd) {
-        String unslashedCmd = cmd.startsWith("/") ? cmd.substring(1) : cmd;
-
-        ServerCommandEvent event = new ServerCommandEvent(Bukkit.getConsoleSender(),  unslashedCmd);
+        ServerCommandEvent event = new ServerCommandEvent(Bukkit.getConsoleSender(), withoutSlash(cmd));
         Bukkit.getPluginManager().callEvent(event);
         if (!event.isCancelled()) {
-            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), unslashedCmd);
+            Bukkit.dispatchCommand(event.getSender(), withoutSlash(event.getCommand()));
         }
         return event;
     }
 
     public static PlayerCommandPreprocessEvent executePlayer(Player player, String cmd) {
-        String unslashedCmd = cmd.startsWith("/") ? cmd.substring(1) : cmd;
-
-        PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, cmd);
+        PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, "/" + withoutSlash(cmd));
         Bukkit.getPluginManager().callEvent(event);
         if (!event.isCancelled()) {
-            player.performCommand(unslashedCmd);
+            event.getPlayer().performCommand(withoutSlash(event.getMessage()));
         }
         return event;
+    }
+
+    private static String withoutSlash(String cmd) {
+        return cmd.startsWith("/") ? cmd.substring(1) : cmd;
     }
 }

@@ -1,63 +1,45 @@
 package dev.entree.vchest.inventory
 
+import dev.entree.vchest.chestPlugin
+import dev.entree.vchest.session.ChestSession
 import org.bukkit.Bukkit
-import org.bukkit.Material
 import org.bukkit.event.EventHandler
+import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
 import org.bukkit.event.inventory.InventoryCloseEvent
+import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.ItemStack
 import org.bukkit.plugin.Plugin
 
 object InventoryEngine : Listener {
-    @EventHandler
+    // Last, so that changes made by other listeners are saved too.
+    @EventHandler(priority = EventPriority.MONITOR)
     fun onClose(e: InventoryCloseEvent) {
-        val chestHolder = e.inventory.holder as? ChestInventoryHolder
-        if (chestHolder != null) {
-            val itemMap = e.inventory.contents.withIndex()
-                .flatMap { pair ->
-                    val item = pair.value
-                    if (item != null && item.type != Material.AIR) {
-                        listOf(pair.index to item)
-                    } else emptyList()
-                }
-                .toMap()
-            chestHolder.onClose(itemMap)
-        }
+        val holder = e.inventory.holder as? ChestInventoryHolder ?: return
+        chestPlugin.sessions.onInventoryClosed(holder.session, e.player.uniqueId)
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    fun onQuit(e: PlayerQuitEvent) {
+        chestPlugin.sessions.onQuit(e.player.uniqueId)
     }
 
     fun register(plugin: Plugin) {
         Bukkit.getPluginManager().registerEvents(InventoryEngine, plugin)
     }
 
-    fun coerceRow(items: Map<Int, ItemStack>, row: Int): Pair<Map<Int, ItemStack>, List<ItemStack>> {
-        val newItems = mutableMapOf<Int, ItemStack>()
-        val maxSize = row * 9
-        val otherItems = mutableListOf<ItemStack>()
-
-        for ((slot, item) in items) {
-            if (slot >= maxSize) {
-                otherItems.add(item)
-            } else {
-                newItems[slot] = item
-            }
-        }
-
-        return newItems to otherItems
-    }
-
+    /** All slots of [items] must fit in [row] rows. */
     @Suppress("DEPRECATION")
     fun createChest(
+        session: ChestSession,
         title: String,
         row: Int,
         items: Map<Int, ItemStack>,
-        onClose: (Map<Int, ItemStack>) -> Unit,
     ): Inventory {
-        val inv = Bukkit.createInventory(
-            ChestInventoryHolder(onClose),
-            row * 9,
-            title
-        )
+        val inv = ChestInventoryHolder(session) { holder ->
+            Bukkit.createInventory(holder, row * 9, title)
+        }.getInventory()
         for ((slot, item) in items) {
             inv.setItem(slot, item)
         }
